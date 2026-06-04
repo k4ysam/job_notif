@@ -39,6 +39,20 @@ def _text(card, selector: str) -> str:
     return el.get_text(strip=True) if el and el.get_text(strip=True) else "Unknown"
 
 
+def _canonical_url(href: str) -> str:
+    """Strip LinkedIn's volatile query string so dedup is stable.
+
+    Guest-search hrefs carry per-request ``refId``/``trackingId`` params that
+    change on every fetch. Since the job_id hashes the URL, leaving them in
+    makes the same posting look new each cycle. The canonical posting id lives
+    in the path (``…-software-engineer-at-trulioo-4423091449``), so we drop the
+    query and any trailing slash.
+    """
+    if not href or href == "Unknown":
+        return "Unknown"
+    return href.split("?", 1)[0].rstrip("/")
+
+
 def _fetch_one(session: requests.Session, query: str, location: str) -> list[dict]:
     params = urllib.parse.urlencode(
         {
@@ -72,7 +86,7 @@ def _fetch_one(session: requests.Session, query: str, location: str) -> list[dic
         if not is_recent(posted):
             continue
         link = card.select_one("a.base-card__full-link")
-        url_href = link["href"].strip() if link and link.has_attr("href") else "Unknown"
+        url_href = _canonical_url(link["href"].strip()) if link and link.has_attr("href") else "Unknown"
         jobs.append(
             {
                 "title": title,
