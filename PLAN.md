@@ -3,9 +3,8 @@
 ## Context & Goal
 
 Build a Python background service for **Samaksh Khandelwal** (McGill CS 2026, 3.7 GPA, 3× SWE internships) that:
-1. Sends a daily 9 AM Windows toast notification reminding him to apply to jobs, **plus a recap of any new jobs posted in the last 24 hours that he may have missed overnight**.
-2. Every 30 minutes scrapes job boards for new **entry-level / new-grad SWE** roles across **Canada only (Montreal, Toronto, Remote-Canada)** and delivers Windows toast notifications for new unseen postings.
-3. **Never surfaces a job posted more than 24 hours ago** — freshness is enforced at the scraper level before dedup.
+1. Sends a daily 9 AM Windows toast notification reminding him to apply to jobs.
+2. Every 30 minutes scrapes job boards for new **entry-level / new-grad SWE** (and optionally PM) roles across **Canada (Montreal, Toronto, Remote)** and delivers Windows toast notifications for new unseen postings.
 
 This is a personal tool — no auth, no multi-user, no web server needed.
 
@@ -121,7 +120,7 @@ Add a helper `get_search_combinations() -> list[tuple[str, str]]` that returns t
 
 ### Task 4 — `notifier.py`
 
-Wrap `winotify` to provide three functions:
+Wrap `winotify` to provide two functions:
 
 ```python
 def notify_job(title: str, company: str, location: str, url: str, source: str) -> None:
@@ -137,17 +136,6 @@ def notify_reminder() -> None:
     Show daily reminder toast:
       Title: "📋 Time to Apply!"
       Body:  "Check your tracker and send out applications today."
-    """
-
-def notify_morning_recap(new_job_count: int, jobs: list[dict]) -> None:
-    """
-    Show a morning recap toast summarizing overnight new jobs.
-      Title: "☀️ Overnight Recap — {N} new jobs"
-      Body:  Up to 3 company+title examples, e.g.:
-             "• Shopify — Backend Engineer\n• Ubisoft — Junior SWE\n• ..."
-      If new_job_count == 0:
-             Body: "No new postings since yesterday. Keep applying!"
-    Shows a single toast (not one per job). The toast is informational only — no action button needed.
     """
 ```
 
@@ -165,17 +153,14 @@ Use `feedparser` to parse Indeed RSS feeds.
 Base URL: https://www.indeed.com/rss?q={query}&l={location}&sort=date&fromage=1
 ```
 
-- `fromage=1` restricts to jobs posted in the **last 24 hours** at the API level.
 - URL-encode the query and location.
 - For each entry: extract `title`, `link`, `summary` (contains company name — parse it out), `published`.
-- **Freshness gate:** Parse `entry.published` into a datetime. Skip any job where `(now - published) > 24 hours`. This is a second safety check on top of `fromage=1`.
 - Company name is usually in `entry.summary` as `<b>{company}</b>` — use BS4 to extract it.
-- **Canada-only gate:** Only return jobs where the location string contains at least one of: `Canada`, `QC`, `ON`, `BC`, `AB`, `Quebec`, `Ontario`, `Montreal`, `Toronto`, `Vancouver`, `Ottawa`, `Remote` (case-insensitive). If location is ambiguous or missing, include it (err on the side of showing more).
 - Return a list of dicts: `{title, company, url, location, source: "Indeed"}`.
 - Add a `2s` sleep between each feed request.
 - Handle HTTP errors gracefully — log and continue, never crash the main loop.
 
-**Seniority filters to apply before returning:**
+**Filters to apply before returning:**
 - Skip if title contains any of: `senior`, `staff`, `principal`, `lead`, `manager`, `director`, `sr.` (case-insensitive)
 - Keep if title contains any of: `junior`, `new grad`, `entry`, `software`, `developer`, `engineer`, `ml`, `backend`, `fullstack`, `full-stack`, `full stack`
 
@@ -195,13 +180,11 @@ https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords=
 **Important implementation notes:**
 - Set a realistic `User-Agent` header (Chrome/Windows).
 - Parse the returned HTML with BS4 — each job is in a `<li>` with class `jobs-search__results-list`.
-- Extract: `data-entity-urn` as the ID, `.base-search-card__title` for title, `.base-search-card__subtitle` for company, `.job-search-card__location` for location, `a.base-card__full-link` href for URL, `.job-search-card__listdate` for posted date.
-- **Freshness gate:** Parse the `datetime` attribute on `.job-search-card__listdate`. Skip jobs older than 24 hours.
-- **Canada-only gate:** Only return jobs where location contains: `Canada`, `QC`, `ON`, `BC`, `AB`, `Quebec`, `Ontario`, `Montreal`, `Toronto`, `Vancouver`, `Ottawa`, `Remote` (case-insensitive).
+- Extract: `data-entity-urn` as the ID, `.base-search-card__title` for title, `.base-search-card__subtitle` for company, `.job-search-card__location` for location, `a.base-card__full-link` href for URL.
 - Add `3s` sleep between requests.
 - If the page returns a 429 or captcha page (check for "auth" in the redirect URL), log a warning and skip — do NOT retry aggressively.
 - Return same dict format: `{title, company, url, location, source: "LinkedIn"}`.
-- Apply the same seniority title filters as Indeed.
+- Apply the same title filters as Indeed.
 
 ---
 
@@ -215,9 +198,8 @@ GET https://remotive.com/api/remote-jobs?category=software-dev&limit=50
 
 - Parse `response["jobs"]` list.
 - Each job has: `title`, `company_name`, `url`, `candidate_required_location`, `published_date`.
-- **Freshness gate:** Parse `published_date` (ISO 8601). Skip jobs where `(now - published_date) > 24 hours`.
-- **Canada-only gate:** Only include jobs where `candidate_required_location` contains "Canada", "Worldwide", "Anywhere", or is empty/blank. Exclude jobs explicitly locked to non-Canadian regions (e.g. "USA Only", "Europe Only", "US residents only").
-- Apply same seniority title filters.
+- Filter: only include jobs where `candidate_required_location` contains "Canada", "Worldwide", "Remote", or is empty.
+- Apply same title seniority filters.
 - Return `{title, company, url, location, source: "Remotive"}`.
 - Cache the last-fetched timestamp — only process jobs `published_date` > last run time.
 
@@ -237,7 +219,7 @@ Usage:
 ```
 
 **Scheduler setup** using `APScheduler` (`BlockingScheduler`):
-- Job 1: `cron` trigger, `hour=HH, minute=MM` from config → calls `send_morning_reminder_and_recap()`
+- Job 1: `cron` trigger, `hour=HH, minute=MM` from config → calls `send_morning_reminder()`
 - Job 2: `interval` trigger, `minutes=30` from config → calls `run_scrape_cycle()`
 
 **`run_scrape_cycle()`:**
