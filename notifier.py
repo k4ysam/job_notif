@@ -1,14 +1,20 @@
-"""Windows toast notifications via winotify.
+"""Windows toast nudges via winotify.
 
-winotify only exists on Windows. The import is guarded so the rest of the
-codebase (scrapers, db, scheduler logic) can be exercised on any OS — when
-winotify is unavailable we fall back to a logged line instead of a toast.
+In the UI+nudge architecture we never toast per job. There are exactly two
+toasts, both of which simply point the user at the app:
+
+  * notify_nudge()          -- periodic "X new jobs — open the app"
+  * notify_morning_recap()  -- 9 AM "you have N unread jobs from yesterday"
+
+Both carry an "Open App" action that launches ``open_app.bat`` (which starts
+the tkinter UI). winotify only exists on Windows; the import is guarded so the
+rest of the codebase runs on any OS, falling back to a logged line.
 """
 
 from __future__ import annotations
 
 import logging
-import urllib.parse
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -21,87 +27,56 @@ except ImportError:  # non-Windows, or winotify not installed
     logger.warning("winotify unavailable — notifications will be logged, not shown.")
 
 # App id shown as the toast's attribution line.
-_APP_ID = "Job Alert System"
+_APP_ID = "Job Board"
 
-# winotify launches the URL via the shell; keep URL-significant chars intact.
-_URL_SAFE = "/:?=&%#@+,;~"
-
-
-def _safe_url(url: str) -> str:
-    """URL-encode just enough that winotify's launch action stays valid."""
-    return urllib.parse.quote(url, safe=_URL_SAFE)
+# Launcher the "Open App" button runs. Resolved next to this file so the toast
+# action works regardless of the process's current working directory.
+_OPEN_APP_BAT = Path(__file__).resolve().parent / "open_app.bat"
 
 
-def notify_job(title: str, company: str, location: str, url: str, source: str) -> None:
-    """Show (or log) a toast for a single new job posting."""
-    body = f"{title}\n{location} - via {source}"
+def _show(title: str, msg: str, *, with_open_button: bool) -> None:
+    """Build and show a toast, attaching the Open App action when asked.
 
+    Centralises the winotify dance so the two public nudges stay tiny. Any
+    failure is swallowed and logged — a toast must never break the scheduler.
+    """
     if not WINOTIFY_AVAILABLE:
-        logger.info("[toast:job] %s | %s | %s | %s", company, title, location, url)
+        logger.info("[toast] %s — %s", title, msg.replace("\n", " | "))
         return
-
     try:
-        toast = Notification(
-            app_id=_APP_ID,
-            title=f"New: {company}",
-            msg=body,
-            duration="long",
-        )
+        toast = Notification(app_id=_APP_ID, title=title, msg=msg, duration="long")
         toast.set_audio(audio.Default, loop=False)
-        if url:
-            toast.add_actions(label="Open Job", launch=_safe_url(url))
+        if with_open_button:
+            toast.add_actions(label="Open App", launch=str(_OPEN_APP_BAT))
         toast.show()
     except Exception as exc:  # never let a toast failure bubble into the loop
-        logger.error("Failed to show job toast for %s @ %s: %s", title, company, exc)
+        logger.error("Failed to show toast %r: %s", title, exc)
 
 
-def notify_recap(count: int, top_jobs: list[dict]) -> None:
-    """Show (or log) a morning recap of jobs seen overnight.
+def notify_nudge(count: int, *, peak: bool) -> None:
+    """Fire the periodic "check the app" nudge.
 
-    ``top_jobs`` is the (already truncated) list of jobs to name in the body;
-    the "Open Log" button opens the log file with its default handler.
+    Caller decides *whether* to call this (peak always; off-peak only when
+    count > 0); this function only decides the wording.
     """
-    lines = []
-    for job in top_jobs:
-        title = (job.get("title") or "Unknown")[:60]
-        company = (job.get("company") or "Unknown")[:40]
-        lines.append(f"- {title} ({company})")
-    body = "\n".join(lines)[:200] or "See the log for details."
-
-    if not WINOTIFY_AVAILABLE:
-        logger.info("[toast:recap] %d new jobs overnight | %s", count, body.replace("\n", " | "))
-        return
-
-    try:
-        from config import config  # local import to avoid a circular dependency
-
-        toast = Notification(
-            app_id=_APP_ID,
-            title=f"{count} new jobs overnight",
-            msg=body,
-            duration="long",
+    if peak:
+        title = "🔔 New jobs this half-hour" if count else "🔔 Keep applying"
+        msg = (
+            f"{count} new job{'s' if count != 1 else ''} — open the app"
+            if count
+            else "No new jobs right now — keep sending applications."
         )
-        toast.set_audio(audio.Default, loop=False)
-        toast.add_actions(label="Open Log", launch=str(config.log_file))
-        toast.show()
-    except Exception as exc:
-        logger.error("Failed to show recap toast: %s", exc)
+    else:
+        title = "🌙 Late jobs just posted"
+        msg = f"{count} late job{'s' if count != 1 else ''} just posted — open the app"
+    _show(title, msg, with_open_button=True)
 
 
-def notify_reminder() -> None:
-    """Show (or log) the daily 'go apply to jobs' reminder toast."""
-    if not WINOTIFY_AVAILABLE:
-        logger.info("[toast:reminder] Time to Apply! Send out applications today.")
-        return
+def notify_morning_recap(count: int) -> None:
+    """Fire the 9 AM recap for yesterday's still-unread jobs.
 
-    try:
-        toast = Notification(
-            app_id=_APP_ID,
-            title="Time to Apply!",
-            msg="Check your tracker and send out applications today.",
-            duration="long",
-        )
-        toast.set_audio(audio.Default, loop=False)
-        toast.show()
-    except Exception as exc:
-        logger.error("Failed to show reminder toast: %s", exc)
+    Caller skips this entirely when count == 0 (no empty toast).
+    """
+    title = "📋 Unread from yesterday"
+    msg = f"{count} job{'s' if count != 1 else ''} from yesterday you haven't checked"
+    _show(title, msg, with_open_button=True)

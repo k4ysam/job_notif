@@ -1,11 +1,16 @@
-"""Job Alert System — main entry point and scheduler.
+"""Job Board — background scraper + periodic nudge scheduler.
+
+This is the *headless* half of the two-process design. It scrapes job boards
+on a schedule, writes new postings to SQLite **silently**, and fires a single
+"check the app" toast per cycle. The UI half (``app.py``) reads the same DB.
 
 Usage:
-  python job_monitor.py                  # Run both loops forever
-  python job_monitor.py --scrape-now     # One-shot scrape + notify, then exit
-  python job_monitor.py --reminder-now   # Fire the morning reminder, then exit
+  python job_monitor.py                  # Run the scheduler forever
+  python job_monitor.py --scrape-now     # One-shot silent scrape, then exit
+  python job_monitor.py --nudge-now      # Scrape + fire one nudge toast, exit
+  python job_monitor.py --reminder-now   # Fire the morning recap toast, exit
   python job_monitor.py --list-recent    # Print last 20 seen jobs, then exit
-  python job_monitor.py --install-startup# Copy the .bat to the Startup folder
+  python job_monitor.py --install-startup# Copy start_monitor.bat to Startup
 
 Design invariant: a failure in any single scraper or notification must never
 take down the scheduler. Every external call is wrapped in try/except.
@@ -18,7 +23,7 @@ import logging
 import os
 import shutil
 import sys
-import time
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -38,7 +43,7 @@ SCRAPERS = [
     ("ATS/Startup", ats),
 ]
 
-_BAT_NAME = "start_job_monitor.bat"
+_BAT_NAME = "start_monitor.bat"
 
 
 def setup_logging() -> None:
@@ -59,9 +64,10 @@ def setup_logging() -> None:
 
 
 def run_scrape_cycle() -> int:
-    """Run every scraper, notify on unseen jobs, dedup via SQLite.
+    """Run every scraper and write unseen Canadian jobs to the DB silently.
 
-    Returns the number of new jobs notified this cycle.
+    No notifications here — this only persists new rows. Returns the number of
+    genuinely-new jobs written this cycle, which the nudge uses as its count.
     """
     queries = config.search_queries
     locations = config.locations
@@ -83,57 +89,72 @@ def run_scrape_cycle() -> int:
                 job_id = db.compute_job_id(
                     job["source"], job["title"], job["company"], job["url"]
                 )
-                if db.is_seen(config.db_file, job_id):
-                    continue
-                notifier.notify_job(
-                    job["title"], job["company"], job["location"], job["url"], job["source"]
-                )
-                db.mark_seen(
+                is_new = db.mark_seen(
                     config.db_file,
                     job_id,
                     job["title"],
                     job["company"],
                     job["url"],
+                    job["location"],
                     job["source"],
                 )
-                new_count += 1
-                time.sleep(0.5)  # don't machine-gun the notification center
+                if is_new:
+                    new_count += 1
             except Exception as exc:
                 logger.error("Failed handling a %s job (%r): %s", name, job.get("title"), exc)
 
-    logger.info("Scrape cycle complete — %d new job(s) notified.", new_count)
+    logger.info("Scrape cycle complete — %d new job(s) written.", new_count)
     return new_count
 
 
-def send_morning_recap() -> None:
-    """Summarise jobs seen in the last 12 hours as a single toast.
+def _is_scrape_hour(hour: int) -> bool:
+    """True if ``hour`` is a peak hour or one of the discrete off-peak hours."""
+    return config.is_peak_hour(hour) or hour in config.scrape_offpeak_hours
 
-    Skipped entirely when nothing was seen overnight (no empty toast).
+
+def run_cycle() -> None:
+    """Scheduled unit of work: guard → scrape → nudge.
+
+    Fired by both the peak (every N min, 8–17) and off-peak (17/20/23) cron
+    jobs. The nudge wording and the fire/skip decision depend on whether the
+    current hour is peak.
+    """
+    now = datetime.now()
+    if config.scrape_weekdays_only and now.weekday() >= 5:
+        logger.info("Weekend and SCRAPE_WEEKDAYS_ONLY is set — skipping cycle.")
+        return
+    if not _is_scrape_hour(now.hour):
+        logger.info("Outside scraping hours (%02d:00), skipping.", now.hour)
+        return
+
+    new_count = run_scrape_cycle()
+    peak = config.is_peak_hour(now.hour)
+
+    # Peak: always nudge (keeps the check-the-app habit, even at 0). Off-peak:
+    # only nudge when something actually arrived.
+    if peak or new_count > 0:
+        try:
+            notifier.notify_nudge(new_count, peak=peak)
+        except Exception as exc:
+            logger.error("Failed to fire nudge: %s", exc)
+    else:
+        logger.info("Off-peak with 0 new jobs — no nudge.")
+
+
+def send_morning_recap() -> None:
+    """Fire the 9 AM recap for yesterday's jobs the user never opened.
+
+    Skipped entirely when everything was already viewed (no empty toast).
     """
     try:
-        jobs = db.get_recent_jobs(config.db_file, hours=12)
-        if not jobs:
-            logger.info("Morning recap: nothing seen in the last 12h — skipping toast.")
+        unread = [j for j in db.get_yesterdays_jobs(config.db_file) if not j["user_viewed"]]
+        if not unread:
+            logger.info("Morning recap: no unread jobs from yesterday — skipping toast.")
             return
-        notifier.notify_recap(len(jobs), jobs[:3])
-        logger.info("Morning recap fired (%d jobs in last 12h).", len(jobs))
+        notifier.notify_morning_recap(len(unread))
+        logger.info("Morning recap fired (%d unread from yesterday).", len(unread))
     except Exception as exc:
         logger.error("Failed to send morning recap: %s", exc)
-
-
-def send_morning_reminder() -> None:
-    """Fire the daily 'go apply' reminder toast."""
-    try:
-        notifier.notify_reminder()
-        logger.info("Morning reminder fired.")
-    except Exception as exc:
-        logger.error("Failed to send morning reminder: %s", exc)
-
-
-def run_morning_jobs() -> None:
-    """Fire the morning toasts in sequence: recap first, then the reminder."""
-    send_morning_recap()
-    send_morning_reminder()
 
 
 def list_recent(limit: int = 20) -> None:
@@ -177,32 +198,52 @@ def install_startup() -> None:
 
 
 def run_forever() -> None:
-    """Start both scheduled jobs and block."""
+    """Start the scheduled jobs and block.
+
+    Three jobs: a peak loop (every nudge_interval minutes, peak window), an
+    off-peak loop (discrete evening hours), and the morning recap.
+    """
     from apscheduler.schedulers.blocking import BlockingScheduler
 
     scheduler = BlockingScheduler()
+
+    peak_hours = f"{config.scrape_peak_start}-{config.scrape_peak_stop - 1}"
     scheduler.add_job(
-        run_morning_jobs,
+        run_cycle,
+        trigger="cron",
+        hour=peak_hours,
+        minute=f"*/{config.nudge_interval_minutes}",
+        id="peak_cycle",
+    )
+
+    offpeak_hours = ",".join(str(h) for h in config.scrape_offpeak_hours)
+    if offpeak_hours:
+        scheduler.add_job(
+            run_cycle,
+            trigger="cron",
+            hour=offpeak_hours,
+            minute=0,
+            id="offpeak_cycle",
+        )
+
+    scheduler.add_job(
+        send_morning_recap,
         trigger="cron",
         hour=config.reminder_hour,
         minute=config.reminder_minute,
-        id="morning_jobs",
-    )
-    scheduler.add_job(
-        run_scrape_cycle,
-        trigger="interval",
-        minutes=config.scrape_interval_minutes,
-        id="scrape_cycle",
-        next_run_time=None,  # first run happens after one interval
+        id="morning_recap",
     )
 
     logger.info(
-        "Scheduler starting — reminder at %s, scraping every %d min. Ctrl+C to stop.",
+        "Scheduler starting — peak %s every %dm, off-peak at %s, recap at %s. Ctrl+C to stop.",
+        peak_hours,
+        config.nudge_interval_minutes,
+        offpeak_hours or "(none)",
         config.morning_reminder_time,
-        config.scrape_interval_minutes,
     )
-    # Kick off an immediate scrape so the user isn't waiting a full interval.
-    run_scrape_cycle()
+    # Kick off one cycle now so the user isn't waiting a full interval (guards
+    # inside run_cycle keep it quiet outside scraping hours / on weekends).
+    run_cycle()
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):
@@ -210,22 +251,26 @@ def run_forever() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Personal job-alert background service.")
+    parser = argparse.ArgumentParser(description="Personal job-board background service.")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--scrape-now", action="store_true", help="One-shot scrape + notify, then exit.")
-    group.add_argument("--reminder-now", action="store_true", help="Fire the recap + reminder toasts, then exit.")
+    group.add_argument("--scrape-now", action="store_true", help="One-shot silent scrape, then exit.")
+    group.add_argument("--nudge-now", action="store_true", help="Scrape + fire one nudge toast, then exit.")
+    group.add_argument("--reminder-now", action="store_true", help="Fire the morning recap toast, then exit.")
     group.add_argument("--list-recent", action="store_true", help="Print the last 20 seen jobs, then exit.")
     group.add_argument("--install-startup", action="store_true", help="Install the launcher to Startup, then exit.")
     args = parser.parse_args()
 
     setup_logging()
     db.init_db(config.db_file)
-    db.cleanup_old(config.db_file, days=7)  # keep the dedup store lean
+    db.cleanup_old(config.db_file, days=7)  # keep the store lean
 
     if args.scrape_now:
         run_scrape_cycle()
+    elif args.nudge_now:
+        new_count = run_scrape_cycle()
+        notifier.notify_nudge(new_count, peak=True)
     elif args.reminder_now:
-        run_morning_jobs()
+        send_morning_recap()
     elif args.list_recent:
         list_recent()
     elif args.install_startup:
