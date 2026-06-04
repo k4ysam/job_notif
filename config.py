@@ -33,6 +33,22 @@ def _split_csv(raw: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _split_int_csv(raw: str) -> list[int]:
+    """Split a comma-separated env value into ints, skipping non-numeric items."""
+    out: list[int] = []
+    for item in _split_csv(raw):
+        try:
+            out.append(int(item))
+        except ValueError:
+            logger.warning("Ignoring non-integer value %r in an int CSV setting", item)
+    return out
+
+
+def _parse_bool(raw: str, default: bool = False) -> bool:
+    """Parse a truthy env string ('true'/'1'/'yes') into a bool."""
+    return raw.strip().lower() in {"1", "true", "yes", "on"} if raw else default
+
+
 @dataclass(frozen=True)
 class Config:
     search_queries: list[str]
@@ -42,6 +58,16 @@ class Config:
     scrape_interval_minutes: int
     log_file: Path
     db_file: Path
+    # Scheduling windows (24h local clock).
+    scrape_peak_start: int                 # peak scraping starts at this hour
+    scrape_peak_stop: int                  # peak scraping ends at this hour (exclusive)
+    scrape_offpeak_hours: list[int]        # discrete off-peak scrape hours
+    nudge_interval_minutes: int            # peak nudge cadence
+    scrape_weekdays_only: bool             # skip Saturday/Sunday scraping
+
+    def is_peak_hour(self, hour: int) -> bool:
+        """True if ``hour`` is within the peak scraping window [start, stop)."""
+        return self.scrape_peak_start <= hour < self.scrape_peak_stop
 
     def get_search_combinations(self) -> list[tuple[str, str]]:
         """Return the query x location cartesian product, capped at MAX_COMBINATIONS."""
@@ -97,6 +123,11 @@ def load_config() -> Config:
         scrape_interval_minutes=int(os.getenv("SCRAPE_INTERVAL_MINUTES", "30")),
         log_file=ROOT / os.getenv("LOG_FILE", "job_monitor.log").strip(),
         db_file=ROOT / os.getenv("DB_FILE", "seen_jobs.db").strip(),
+        scrape_peak_start=int(os.getenv("SCRAPE_PEAK_START", "8")),
+        scrape_peak_stop=int(os.getenv("SCRAPE_PEAK_STOP", "17")),
+        scrape_offpeak_hours=_split_int_csv(os.getenv("SCRAPE_OFFPEAK_HOURS", "17,20,23")),
+        nudge_interval_minutes=int(os.getenv("NUDGE_INTERVAL_MINUTES", "30")),
+        scrape_weekdays_only=_parse_bool(os.getenv("SCRAPE_WEEKDAYS_ONLY", "true"), True),
     )
 
 

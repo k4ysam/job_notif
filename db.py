@@ -1,9 +1,17 @@
-"""SQLite dedup store.
+"""SQLite job store.
 
 The ``seen_jobs`` table is the single source of truth that prevents duplicate
-toast notifications, even across restarts. ``job_id`` is a deterministic
-SHA-256 of ``source|title|company|url`` so the same posting always hashes the
-same way.
+work, even across restarts. ``job_id`` is a deterministic SHA-256 of
+``source|title|company|url`` so the same posting always hashes the same way.
+
+Two responsibilities beyond dedup:
+  * The background scraper writes new rows silently (no notification).
+  * The UI app reads rows to render today's jobs / yesterday's unread, and
+    marks them ``user_viewed`` once the user has looked at them.
+
+Timestamps are stored by SQLite as UTC (``CURRENT_TIMESTAMP``). Any query that
+reasons about "today" / "yesterday" / a clock-hour converts to local time with
+the ``localtime`` modifier so grouping matches the user's wall clock.
 """
 
 from __future__ import annotations
@@ -17,14 +25,26 @@ logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS seen_jobs (
-    job_id   TEXT PRIMARY KEY,
-    title    TEXT,
-    company  TEXT,
-    url      TEXT,
-    source   TEXT,
-    seen_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    job_id      TEXT PRIMARY KEY,
+    title       TEXT,
+    company     TEXT,
+    url         TEXT,
+    location    TEXT,
+    source      TEXT,
+    seen_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    user_viewed INTEGER DEFAULT 0
 );
 """
+
+# Columns added after the original schema shipped. Applied idempotently on
+# init so an existing seen_jobs.db upgrades in place without losing rows.
+_MIGRATIONS = {
+    "location": "ALTER TABLE seen_jobs ADD COLUMN location TEXT",
+    "user_viewed": "ALTER TABLE seen_jobs ADD COLUMN user_viewed INTEGER DEFAULT 0",
+}
+
+# Columns selected for rows handed to the UI / recap consumers.
+_ROW_COLS = "job_id, title, company, url, location, source, seen_at, user_viewed"
 
 
 def compute_job_id(source: str, title: str, company: str, url: str) -> str:
@@ -39,10 +59,20 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _existing_columns(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("PRAGMA table_info(seen_jobs)").fetchall()
+    return {row["name"] for row in rows}
+
+
 def init_db(db_path: str | Path) -> None:
-    """Create the seen_jobs table if it doesn't exist."""
+    """Create the seen_jobs table and apply any additive column migrations."""
     with _connect(db_path) as conn:
         conn.execute(_SCHEMA)
+        present = _existing_columns(conn)
+        for column, ddl in _MIGRATIONS.items():
+            if column not in present:
+                conn.execute(ddl)
+                logger.info("Migrated seen_jobs: added column %r", column)
     logger.debug("DB initialised at %s", db_path)
 
 
@@ -61,49 +91,106 @@ def mark_seen(
     title: str,
     company: str,
     url: str,
+    location: str,
     source: str,
-) -> None:
-    """Insert a job record. Idempotent: a repeat job_id is ignored."""
-    with _connect(db_path) as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO seen_jobs (job_id, title, company, url, source) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (job_id, title, company, url, source),
-        )
+) -> bool:
+    """Insert a job record. Idempotent: a repeat job_id is ignored.
 
-
-def get_recent_jobs(
-    db_path: str | Path, limit: int = 50, hours: int | None = None
-) -> list[dict]:
-    """Return recently seen jobs, newest first.
-
-    By default returns the most recent ``limit`` rows. If ``hours`` is given,
-    instead returns every job seen within that many hours (used by the morning
-    recap to summarise overnight finds).
+    Returns True if the row was newly inserted, False if it was already known.
+    Callers use this to count genuinely-new jobs without a separate is_seen
+    round-trip.
     """
     with _connect(db_path) as conn:
-        if hours is not None:
-            rows = conn.execute(
-                "SELECT title, company, url, source, seen_at FROM seen_jobs "
-                "WHERE seen_at >= datetime('now', ?) "
-                "ORDER BY seen_at DESC, rowid DESC",
-                (f"-{int(hours)} hours",),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT title, company, url, source, seen_at FROM seen_jobs "
-                "ORDER BY seen_at DESC, rowid DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO seen_jobs "
+            "(job_id, title, company, url, location, source) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (job_id, title, company, url, location, source),
+        )
+        return cur.rowcount > 0
+
+
+def get_recent_jobs(db_path: str | Path, limit: int = 50) -> list[dict]:
+    """Return the most recently seen jobs, newest first (used by --list-recent)."""
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT {_ROW_COLS} FROM seen_jobs "
+            "ORDER BY seen_at DESC, rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
     return [dict(row) for row in rows]
+
+
+def get_jobs_since(db_path: str | Path, since_iso: str) -> list[dict]:
+    """Return jobs whose ``seen_at`` is strictly after ``since_iso`` (UTC).
+
+    ``since_iso`` is compared as a UTC timestamp string ("YYYY-MM-DD HH:MM:SS"),
+    matching SQLite's CURRENT_TIMESTAMP storage. Used by the nudge to count what
+    arrived since the previous nudge.
+    """
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT {_ROW_COLS} FROM seen_jobs "
+            "WHERE seen_at > ? ORDER BY seen_at DESC, rowid DESC",
+            (since_iso,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_todays_jobs(db_path: str | Path) -> list[dict]:
+    """Return jobs seen today (local time), newest first.
+
+    Drives the UI's "Today's jobs" list, which the window groups by clock-hour.
+    """
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT {_ROW_COLS} FROM seen_jobs "
+            "WHERE date(seen_at, 'localtime') = date('now', 'localtime') "
+            "ORDER BY seen_at DESC, rowid DESC"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_yesterdays_jobs(db_path: str | Path) -> list[dict]:
+    """Return jobs seen yesterday (local midnight-to-midnight), newest first."""
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT {_ROW_COLS} FROM seen_jobs "
+            "WHERE date(seen_at, 'localtime') = "
+            "date('now', 'localtime', '-1 day') "
+            "ORDER BY seen_at DESC, rowid DESC"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_unseen_by_user(db_path: str | Path) -> list[dict]:
+    """Return jobs the user has not yet opened (``user_viewed = 0``).
+
+    The morning recap intersects this with yesterday's jobs; the UI uses it to
+    populate the pinned "Yesterday's unread" section.
+    """
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT {_ROW_COLS} FROM seen_jobs "
+            "WHERE user_viewed = 0 ORDER BY seen_at DESC, rowid DESC"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def mark_viewed(db_path: str | Path, job_id: str) -> None:
+    """Flag a job as opened so it stops surfacing in unread sections."""
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE seen_jobs SET user_viewed = 1 WHERE job_id = ?", (job_id,)
+        )
 
 
 def cleanup_old(db_path: str | Path, days: int = 7) -> int:
     """Delete rows older than ``days``. Returns the number removed.
 
-    Keeps the dedup store lean. Run once on startup. Note: pruning a job means
-    it can re-notify if it is still live and re-scraped, which is acceptable for
-    rows this old.
+    Keeps the store lean. Run once on startup. Note: pruning a job means it can
+    re-surface if it is still live and re-scraped, which is acceptable for rows
+    this old.
     """
     with _connect(db_path) as conn:
         cur = conn.execute(
@@ -112,5 +199,5 @@ def cleanup_old(db_path: str | Path, days: int = 7) -> int:
         )
         removed = cur.rowcount
     if removed:
-        logger.info("Pruned %d job(s) older than %d days from the dedup store.", removed, days)
+        logger.info("Pruned %d job(s) older than %d days from the store.", removed, days)
     return removed
