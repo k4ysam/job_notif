@@ -22,6 +22,7 @@ import argparse
 import logging
 import os
 import shutil
+import socket
 import sys
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -44,6 +45,32 @@ SCRAPERS = [
 ]
 
 _BAT_NAME = "start_monitor.bat"
+
+# Single-instance guard. Two schedulers running at once double-scrape, fire
+# duplicate toasts, and interleave duplicate lines into the shared log file.
+# Binding a loopback socket is an atomic, OS-level lock that the kernel frees
+# automatically when the process dies — no stale lock file to clean up.
+_SINGLE_INSTANCE_PORT = 49222
+_instance_lock: socket.socket | None = None
+
+
+def acquire_single_instance_lock() -> bool:
+    """Bind a loopback port as a process-wide lock.
+
+    Returns True if this process is the sole instance, False if another
+    scheduler already holds the lock. The socket is held in a module global
+    for the process lifetime so the lock is never garbage-collected early.
+    """
+    global _instance_lock
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", _SINGLE_INSTANCE_PORT))
+    except OSError:
+        sock.close()
+        return False
+    sock.listen(1)
+    _instance_lock = sock
+    return True
 
 
 def setup_logging() -> None:
@@ -204,6 +231,13 @@ def run_forever() -> None:
     off-peak loop (discrete evening hours), and the morning recap.
     """
     from apscheduler.schedulers.blocking import BlockingScheduler
+
+    if not acquire_single_instance_lock():
+        logger.warning(
+            "Another job_monitor scheduler is already running — exiting so we "
+            "don't double-scrape or duplicate log lines."
+        )
+        return
 
     scheduler = BlockingScheduler()
 
