@@ -17,7 +17,7 @@ import re
 import requests
 from bs4 import BeautifulSoup
 
-from .filters import passes_filter
+from .filters import CANADA_LOCATIONS, is_canada, is_recent, passes_filter
 
 logger = logging.getLogger(__name__)
 
@@ -25,13 +25,6 @@ _SEARCH = "http://hn.algolia.com/api/v1/search_by_date"
 _ITEM = "http://hn.algolia.com/api/v1/items/{id}"
 _SOURCE = "HN/Startup"
 _HEADERS = {"User-Agent": "JobAlertSystem/1.0 (personal use)"}
-
-# Postings must reference one of these to count as Canada/Remote-eligible.
-_LOCATION_TOKENS = [
-    "remote", "canada", "montreal", "montréal", "toronto", "ontario",
-    "quebec", "québec", "worldwide", "anywhere",
-]
-
 
 def _latest_thread_id() -> int | None:
     """Return the story id of the newest 'Who is hiring?' thread, or None."""
@@ -53,19 +46,28 @@ def _latest_thread_id() -> int | None:
     return None
 
 
-def _detect_location(text: str) -> str | None:
-    """Return the first matching location token found in the posting text."""
+def _display_location(text: str) -> str:
+    """Pick a human-readable Canadian location token for display, else 'Remote'.
+
+    Used only for the toast body; the keep/drop decision is is_canada() on the
+    full first line, which also rejects foreign-qualified remote postings.
+    """
     low = text.lower()
-    for token in _LOCATION_TOKENS:
+    for token in CANADA_LOCATIONS:
         if token in low:
             return token.title()
-    return None
+    return "Remote"
 
 
 def _parse_comment(child: dict) -> dict | None:
     """Turn one top-level HN comment into a job dict, or None if not a match."""
     raw_html = child.get("text") or ""
     if not raw_html:
+        return None
+
+    # Only alert on comments posted in the last 24h (created_at_i is a unix ts).
+    # The monthly thread spans weeks; this keeps us to genuinely fresh postings.
+    if not is_recent(child.get("created_at_i")):
         return None
 
     text = BeautifulSoup(raw_html, "html.parser").get_text("\n").strip()
@@ -82,9 +84,11 @@ def _parse_comment(child: dict) -> dict | None:
     if not passes_filter(title) and not passes_filter(first_line):
         return None
 
-    location = _detect_location(text)
-    if location is None:
-        return None  # not Canada/Remote — skip
+    # Canada-only gate on the full first line (carries the location context),
+    # so "Remote - India" / "US-Remote" postings are rejected.
+    if not is_canada(first_line):
+        return None
+    location = _display_location(first_line)
 
     comment_id = child.get("id")
     url = f"https://news.ycombinator.com/item?id={comment_id}" if comment_id else "Unknown"

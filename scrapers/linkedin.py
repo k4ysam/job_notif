@@ -15,7 +15,7 @@ import urllib.parse
 import requests
 from bs4 import BeautifulSoup
 
-from .filters import passes_filter
+from .filters import is_recent, passes_filter
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +44,9 @@ def _fetch_one(session: requests.Session, query: str, location: str) -> list[dic
         {
             "keywords": query,
             "location": location,
-            "f_E": "2",        # entry level
-            "f_TPR": "r86400",  # posted in last 24h
+            "geoId": "101174742",  # LinkedIn geoId for Canada -- restrict at source
+            "f_E": "2",            # entry level
+            "f_TPR": "r86400",      # posted in last 24h
             "start": "0",
         }
     )
@@ -63,6 +64,12 @@ def _fetch_one(session: requests.Session, query: str, location: str) -> list[dic
     for card in soup.select("li"):
         title = _text(card, ".base-search-card__title")
         if title == "Unknown" or not passes_filter(title):
+            continue
+        # Best-effort recency: the card's <time datetime="..."> if present.
+        # is_recent() fails open when the timestamp is missing.
+        time_el = card.select_one("time")
+        posted = time_el.get("datetime") if time_el and time_el.has_attr("datetime") else None
+        if not is_recent(posted):
             continue
         link = card.select_one("a.base-card__full-link")
         url_href = link["href"].strip() if link and link.has_attr("href") else "Unknown"

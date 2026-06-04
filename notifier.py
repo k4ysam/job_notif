@@ -55,6 +55,39 @@ def notify_job(title: str, company: str, location: str, url: str, source: str) -
         logger.error("Failed to show job toast for %s @ %s: %s", title, company, exc)
 
 
+def notify_recap(count: int, top_jobs: list[dict]) -> None:
+    """Show (or log) a morning recap of jobs seen overnight.
+
+    ``top_jobs`` is the (already truncated) list of jobs to name in the body;
+    the "Open Log" button opens the log file with its default handler.
+    """
+    lines = []
+    for job in top_jobs:
+        title = (job.get("title") or "Unknown")[:60]
+        company = (job.get("company") or "Unknown")[:40]
+        lines.append(f"- {title} ({company})")
+    body = "\n".join(lines)[:200] or "See the log for details."
+
+    if not WINOTIFY_AVAILABLE:
+        logger.info("[toast:recap] %d new jobs overnight | %s", count, body.replace("\n", " | "))
+        return
+
+    try:
+        from config import config  # local import to avoid a circular dependency
+
+        toast = Notification(
+            app_id=_APP_ID,
+            title=f"{count} new jobs overnight",
+            msg=body,
+            duration="long",
+        )
+        toast.set_audio(audio.Default, loop=False)
+        toast.add_actions(label="Open Log", launch=str(config.log_file))
+        toast.show()
+    except Exception as exc:
+        logger.error("Failed to show recap toast: %s", exc)
+
+
 def notify_reminder() -> None:
     """Show (or log) the daily 'go apply to jobs' reminder toast."""
     if not WINOTIFY_AVAILABLE:

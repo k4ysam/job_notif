@@ -16,7 +16,7 @@ import urllib.parse
 import feedparser
 from bs4 import BeautifulSoup
 
-from .filters import passes_filter
+from .filters import is_recent, passes_filter
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +37,9 @@ def _extract_company(summary: str) -> str:
 
 
 def _fetch_one(query: str, location: str) -> list[dict]:
+    # co=ca restricts results to Canadian postings at the source.
     params = urllib.parse.urlencode(
-        {"q": query, "l": location, "sort": "date", "fromage": 1}
+        {"q": query, "l": location, "co": "ca", "sort": "date", "fromage": 1}
     )
     url = f"{_BASE}?{params}"
     feed = feedparser.parse(url)
@@ -47,6 +48,8 @@ def _fetch_one(query: str, location: str) -> list[dict]:
     for entry in feed.entries:
         title = getattr(entry, "title", "").strip()
         if not passes_filter(title):
+            continue
+        if not is_recent(getattr(entry, "published_parsed", None)):
             continue
         jobs.append(
             {

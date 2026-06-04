@@ -72,12 +72,45 @@ def mark_seen(
         )
 
 
-def get_recent_jobs(db_path: str | Path, limit: int = 50) -> list[dict]:
-    """Return the N most recently seen jobs, newest first."""
+def get_recent_jobs(
+    db_path: str | Path, limit: int = 50, hours: int | None = None
+) -> list[dict]:
+    """Return recently seen jobs, newest first.
+
+    By default returns the most recent ``limit`` rows. If ``hours`` is given,
+    instead returns every job seen within that many hours (used by the morning
+    recap to summarise overnight finds).
+    """
     with _connect(db_path) as conn:
-        rows = conn.execute(
-            "SELECT title, company, url, source, seen_at "
-            "FROM seen_jobs ORDER BY seen_at DESC, rowid DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        if hours is not None:
+            rows = conn.execute(
+                "SELECT title, company, url, source, seen_at FROM seen_jobs "
+                "WHERE seen_at >= datetime('now', ?) "
+                "ORDER BY seen_at DESC, rowid DESC",
+                (f"-{int(hours)} hours",),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT title, company, url, source, seen_at FROM seen_jobs "
+                "ORDER BY seen_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
     return [dict(row) for row in rows]
+
+
+def cleanup_old(db_path: str | Path, days: int = 7) -> int:
+    """Delete rows older than ``days``. Returns the number removed.
+
+    Keeps the dedup store lean. Run once on startup. Note: pruning a job means
+    it can re-notify if it is still live and re-scraped, which is acceptable for
+    rows this old.
+    """
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            "DELETE FROM seen_jobs WHERE seen_at < datetime('now', ?)",
+            (f"-{int(days)} days",),
+        )
+        removed = cur.rowcount
+    if removed:
+        logger.info("Pruned %d job(s) older than %d days from the dedup store.", removed, days)
+    return removed

@@ -25,7 +25,7 @@ from pathlib import Path
 import db
 import notifier
 from config import config
-from scrapers import ats, hackernews, indeed, linkedin, remotive
+from scrapers import ats, hackernews, indeed, is_canada, linkedin, remotive
 
 logger = logging.getLogger("job_monitor")
 
@@ -76,6 +76,10 @@ def run_scrape_cycle() -> int:
 
         for job in jobs:
             try:
+                # Canada-only gate: second filter after the per-scraper title
+                # filter. Drop silently if the location isn't Canadian.
+                if not is_canada(job.get("location", "")):
+                    continue
                 job_id = db.compute_job_id(
                     job["source"], job["title"], job["company"], job["url"]
                 )
@@ -101,6 +105,22 @@ def run_scrape_cycle() -> int:
     return new_count
 
 
+def send_morning_recap() -> None:
+    """Summarise jobs seen in the last 12 hours as a single toast.
+
+    Skipped entirely when nothing was seen overnight (no empty toast).
+    """
+    try:
+        jobs = db.get_recent_jobs(config.db_file, hours=12)
+        if not jobs:
+            logger.info("Morning recap: nothing seen in the last 12h — skipping toast.")
+            return
+        notifier.notify_recap(len(jobs), jobs[:3])
+        logger.info("Morning recap fired (%d jobs in last 12h).", len(jobs))
+    except Exception as exc:
+        logger.error("Failed to send morning recap: %s", exc)
+
+
 def send_morning_reminder() -> None:
     """Fire the daily 'go apply' reminder toast."""
     try:
@@ -108,6 +128,12 @@ def send_morning_reminder() -> None:
         logger.info("Morning reminder fired.")
     except Exception as exc:
         logger.error("Failed to send morning reminder: %s", exc)
+
+
+def run_morning_jobs() -> None:
+    """Fire the morning toasts in sequence: recap first, then the reminder."""
+    send_morning_recap()
+    send_morning_reminder()
 
 
 def list_recent(limit: int = 20) -> None:
@@ -156,11 +182,11 @@ def run_forever() -> None:
 
     scheduler = BlockingScheduler()
     scheduler.add_job(
-        send_morning_reminder,
+        run_morning_jobs,
         trigger="cron",
         hour=config.reminder_hour,
         minute=config.reminder_minute,
-        id="morning_reminder",
+        id="morning_jobs",
     )
     scheduler.add_job(
         run_scrape_cycle,
@@ -187,18 +213,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Personal job-alert background service.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--scrape-now", action="store_true", help="One-shot scrape + notify, then exit.")
-    group.add_argument("--reminder-now", action="store_true", help="Fire the reminder toast, then exit.")
+    group.add_argument("--reminder-now", action="store_true", help="Fire the recap + reminder toasts, then exit.")
     group.add_argument("--list-recent", action="store_true", help="Print the last 20 seen jobs, then exit.")
     group.add_argument("--install-startup", action="store_true", help="Install the launcher to Startup, then exit.")
     args = parser.parse_args()
 
     setup_logging()
     db.init_db(config.db_file)
+    db.cleanup_old(config.db_file, days=7)  # keep the dedup store lean
 
     if args.scrape_now:
         run_scrape_cycle()
     elif args.reminder_now:
-        send_morning_reminder()
+        run_morning_jobs()
     elif args.list_recent:
         list_recent()
     elif args.install_startup:

@@ -19,26 +19,17 @@ import time
 import requests
 
 from config import config
-from .filters import passes_filter
+from .filters import is_canada, passes_filter
 
 logger = logging.getLogger(__name__)
 
 _SLEEP_SECONDS = 2
 _HEADERS = {"User-Agent": "JobAlertSystem/1.0 (personal use)"}
 
-# Keep only roles that are Canada/Remote-eligible (these are curated startups,
-# many US-based, so we drop onsite-US listings). Empty/unknown location passes.
-_LOCATION_OK = [
-    "remote", "canada", "montreal", "montréal", "toronto", "ontario",
-    "quebec", "québec", "worldwide", "anywhere",
-]
-
-
-def _location_allowed(location: str) -> bool:
-    if not location or not location.strip():
-        return True
-    loc = location.lower()
-    return any(token in loc for token in _LOCATION_OK)
+# These are curated startups, many US-based, so we keep only Canada/Remote roles
+# via the shared is_canada() gate. Recency is intentionally NOT enforced here: a
+# startup opening from last week you haven't seen is still worth a one-time toast
+# (dedup prevents repeats).
 
 
 def _company_from_slug(slug: str) -> str:
@@ -57,7 +48,7 @@ def _fetch_lever(slug: str) -> list[dict]:
         if not passes_filter(title):
             continue
         location = ((post.get("categories") or {}).get("location") or "").strip()
-        if not _location_allowed(location):
+        if not is_canada(location):
             continue
         jobs.append(
             {
@@ -83,7 +74,7 @@ def _fetch_greenhouse(slug: str) -> list[dict]:
         if not passes_filter(title):
             continue
         location = ((post.get("location") or {}).get("name") or "").strip()
-        if not _location_allowed(location):
+        if not is_canada(location):
             continue
         jobs.append(
             {

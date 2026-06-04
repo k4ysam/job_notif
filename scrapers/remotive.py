@@ -11,25 +11,14 @@ import logging
 
 import requests
 
-from .filters import passes_filter
+from .filters import is_canada, is_recent, passes_filter
 
 logger = logging.getLogger(__name__)
 
 _API = "https://remotive.com/api/remote-jobs"
 _SOURCE = "Remotive"
 
-# A candidate_required_location is acceptable if it mentions one of these
-# (case-insensitive) or is empty/unspecified.
-_LOCATION_OK = ["canada", "worldwide", "remote", "anywhere", "north america", "americas"]
-
 _HEADERS = {"User-Agent": "JobAlertSystem/1.0 (personal use)"}
-
-
-def _location_allowed(location: str) -> bool:
-    if not location or not location.strip():
-        return True
-    loc = location.lower()
-    return any(token in loc for token in _LOCATION_OK)
 
 
 def fetch(queries: list[str], locations: list[str]) -> list[dict]:
@@ -54,8 +43,10 @@ def fetch(queries: list[str], locations: list[str]) -> list[dict]:
         title = (item.get("title") or "").strip()
         if not passes_filter(title):
             continue
+        if not is_recent(item.get("published_date")):
+            continue
         location = (item.get("candidate_required_location") or "").strip()
-        if not _location_allowed(location):
+        if not is_canada(location):
             continue
         jobs.append(
             {

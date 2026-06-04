@@ -2,8 +2,14 @@
 
 A personal Windows background service that:
 
-1. **Reminds you every morning** (default 9:00 AM) to apply to jobs via a toast notification.
-2. **Scrapes job boards every 30 minutes** for new entry-level / new-grad SWE & ML roles across Canada (Montreal, Toronto, Remote) — including **startups** — and fires a Windows toast for each new posting it hasn't shown before.
+1. **Every morning** (default 9:00 AM) fires two toasts in sequence: a **recap** of jobs found overnight (skipped if there were none), then a **reminder** to go apply.
+2. **Scrapes job boards every 30 minutes** for new entry-level / new-grad SWE & ML roles — including **startups** — and fires a Windows toast for each new posting it hasn't shown before.
+
+**Canada roles only.** Every posting must clear two gates before it can notify:
+a title filter (entry-level + technical) and a **location filter** that keeps
+only Canadian locations (Montreal, Toronto, Vancouver, Ottawa, Calgary,
+Edmonton, Québec) plus bare **Remote**. Postings are also dropped if they're
+**older than 24 hours** (ATS startup boards excepted — see below).
 
 Sources: **Indeed** (RSS), **LinkedIn** (guest search), **Remotive** (remote API), **Hacker News "Who is hiring?"** (startups), and **Lever/Greenhouse** company boards (startups).
 
@@ -47,7 +53,7 @@ Append it to the comma-separated list. Unknown/invalid slugs are simply skipped
 
 ```powershell
 python job_monitor.py --scrape-now      # scrape all sources once + notify
-python job_monitor.py --reminder-now    # fire the reminder toast immediately
+python job_monitor.py --reminder-now    # fire the recap + reminder toasts immediately
 python job_monitor.py --list-recent     # print the last 20 jobs seen
 ```
 
@@ -111,6 +117,12 @@ job_monitor.py  ── APScheduler ─┬─ cron 09:00      → notify_reminder
 ```
 
 Every scraper returns the same dict shape
-(`title, company, url, location, source`) and shares one case-insensitive title
-filter (`scrapers/filters.py`) that excludes senior roles and requires a
-technical/new-grad keyword.
+(`title, company, url, location, source`) and shares the filters in
+`scrapers/filters.py`:
+
+- **`passes_filter(title)`** — excludes senior roles, requires a technical/new-grad keyword.
+- **`is_canada(location)`** — Canada-only gate, applied centrally in `run_scrape_cycle()`. Fail-closed: unknown locations are dropped.
+- **`is_recent(published)`** — drops postings older than 24h. Fail-open on unparseable timestamps. Applied in Indeed, Remotive, LinkedIn (best-effort), and HN. **Not** applied to Lever/Greenhouse boards — a startup opening from last week you haven't seen is still worth one toast, and dedup prevents repeats.
+
+Indeed restricts to Canada at the source via `co=ca`; LinkedIn via Canada's
+`geoId=101174742`. The DB prunes rows older than 7 days on every startup.
