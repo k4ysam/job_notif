@@ -43,6 +43,16 @@ _MIGRATIONS = {
     "user_viewed": "ALTER TABLE seen_jobs ADD COLUMN user_viewed INTEGER DEFAULT 0",
 }
 
+# Small key/value side table used as a cross-process signal channel. The
+# scraper and the UI run as separate processes; the UI watches keys here (e.g.
+# ``last_cycle_at``) to know when to redraw, without any direct IPC.
+_META_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
 # Columns selected for rows handed to the UI / recap consumers.
 _ROW_COLS = "job_id, title, company, url, location, source, seen_at, user_viewed"
 
@@ -68,6 +78,7 @@ def init_db(db_path: str | Path) -> None:
     """Create the seen_jobs table and apply any additive column migrations."""
     with _connect(db_path) as conn:
         conn.execute(_SCHEMA)
+        conn.execute(_META_SCHEMA)
         present = _existing_columns(conn)
         for column, ddl in _MIGRATIONS.items():
             if column not in present:
@@ -108,6 +119,24 @@ def mark_seen(
             (job_id, title, company, url, location, source),
         )
         return cur.rowcount > 0
+
+
+def set_meta(db_path: str | Path, key: str, value: str) -> None:
+    """Upsert a key/value pair into the meta side table."""
+    with _connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            (key, str(value)),
+        )
+
+
+def get_meta(db_path: str | Path, key: str, default: str | None = None) -> str | None:
+    """Return the value for ``key``, or ``default`` if it is not set."""
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = ? LIMIT 1", (key,)
+        ).fetchone()
+    return row["value"] if row else default
 
 
 def get_recent_jobs(db_path: str | Path, limit: int = 50) -> list[dict]:

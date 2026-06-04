@@ -131,6 +131,12 @@ def run_scrape_cycle() -> int:
                 logger.error("Failed handling a %s job (%r): %s", name, job.get("title"), exc)
 
     logger.info("Scrape cycle complete — %d new job(s) written.", new_count)
+    # Signal any open UI to redraw. Advances every cycle (even at 0 new) so the
+    # window's "updated" stamp tracks the scraper without direct IPC.
+    try:
+        db.set_meta(config.db_file, "last_cycle_at", datetime.utcnow().isoformat(timespec="seconds"))
+    except Exception as exc:
+        logger.error("Failed to record cycle signal: %s", exc)
     return new_count
 
 

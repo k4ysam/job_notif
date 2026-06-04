@@ -24,6 +24,10 @@ from .job_card import JobCard
 
 logger = logging.getLogger(__name__)
 
+# How often the window checks the DB for a completed scrape cycle. A single
+# indexed read of the meta table, so a tight interval is cheap.
+_UPDATE_POLL_MS = 5000
+
 
 class MainWindow:
     def __init__(self, root: tk.Tk) -> None:
@@ -40,6 +44,11 @@ class MainWindow:
         self._build_scroll_area()
         self.refresh()
 
+        # Auto-refresh: watch the scraper's per-cycle signal and redraw when it
+        # advances, so the window stays live without a manual Refresh click.
+        self._last_cycle_signal = db.get_meta(config.db_file, "last_cycle_at")
+        self._schedule_update_check()
+
     # ─── Chrome ───────────────────────────────────────────────────────────
     def _build_header(self) -> None:
         bar = tk.Frame(self.root, bg=styles.BG)
@@ -49,6 +58,12 @@ class MainWindow:
             bar, text="Job Board", font=styles.FONT_HEADER,
             fg=styles.TEXT_PRIMARY, bg=styles.BG,
         ).pack(side="left")
+
+        self._status = tk.Label(
+            bar, text="", font=styles.FONT_SMALL,
+            fg=styles.TEXT_SECONDARY, bg=styles.BG,
+        )
+        self._status.pack(side="left", padx=(10, 0), pady=(6, 0))
 
         for text, cmd in (("✕", self.root.destroy), ("Refresh", self.refresh)):
             tk.Button(
@@ -100,8 +115,16 @@ class MainWindow:
         self._pin_btn.configure(bg=styles.ACCENT if self._topmost else styles.SOURCE_BADGE_BG)
 
     # ─── Rendering ────────────────────────────────────────────────────────
-    def refresh(self) -> None:
-        """Re-read the DB and redraw the whole list."""
+    def refresh(self, *, reset_scroll: bool = True) -> None:
+        """Re-read the DB and redraw the whole list.
+
+        ``reset_scroll`` is True for the initial load and the manual Refresh
+        button. Auto-refresh passes False so a background redraw keeps the
+        user's current scroll position instead of yanking back to the top.
+        """
+        prev_top = self._canvas.yview()[0]
+        self._status.configure(text=f"updated {self._now_label()}")
+
         for child in self._list.winfo_children():
             child.destroy()
 
@@ -131,7 +154,32 @@ class MainWindow:
         # Displaying a job counts as surfacing it — mark everything shown viewed
         # so it won't reappear in tomorrow's unread section.
         self._mark_all_viewed(yesterday_unread + today)
-        self._canvas.yview_moveto(0.0)
+
+        if reset_scroll:
+            self._canvas.yview_moveto(0.0)
+        else:
+            # Restore after the list re-lays out and scrollregion updates.
+            self.root.after_idle(lambda: self._canvas.yview_moveto(prev_top))
+
+    @staticmethod
+    def _now_label() -> str:
+        return datetime.now().strftime("%I:%M %p").lstrip("0")
+
+    # ─── Auto-refresh ─────────────────────────────────────────────────────
+    def _schedule_update_check(self) -> None:
+        self.root.after(_UPDATE_POLL_MS, self._check_for_updates)
+
+    def _check_for_updates(self) -> None:
+        """Redraw when the scraper signals a completed cycle (new ``last_cycle_at``)."""
+        try:
+            signal = db.get_meta(config.db_file, "last_cycle_at")
+            if signal and signal != self._last_cycle_signal:
+                self._last_cycle_signal = signal
+                self.refresh(reset_scroll=False)
+        except Exception as exc:
+            logger.error("Auto-refresh check failed: %s", exc)
+        finally:
+            self._schedule_update_check()
 
     def _render_grouped_by_hour(self, jobs: list[dict]) -> None:
         """Group today's jobs under '── 3:30 PM ──' style dividers.
