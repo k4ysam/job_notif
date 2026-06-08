@@ -108,6 +108,22 @@ Copies `start_monitor.bat` into your Windows Startup folder (launches via
 `pythonw`, no console window). To stop, delete it from:
 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`
 
+### Open the window every morning
+
+```powershell
+python job_monitor.py --install-morning-launch
+```
+
+Registers a Windows **Scheduled Task** (`JobBoardMorning`) that opens the Job
+Board window daily at `MORNING_REMINDER_TIME` (default 09:00). Unlike the
+Startup folder, this fires at a fixed time every day, not just at login. Re-run
+it after changing `MORNING_REMINDER_TIME` to update the time. Manage it with:
+
+```powershell
+schtasks /Run    /TN JobBoardMorning        # open it now
+schtasks /Delete /TN JobBoardMorning /F     # remove the morning launch
+```
+
 ## 6. Using the window
 
 - **Today's jobs** are grouped under `── 3:30 PM ──` dividers, newest first.

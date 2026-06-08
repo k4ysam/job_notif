@@ -11,6 +11,7 @@ Usage:
   python job_monitor.py --reminder-now   # Fire the morning recap toast, exit
   python job_monitor.py --list-recent    # Print last 20 seen jobs, then exit
   python job_monitor.py --install-startup# Copy start_monitor.bat to Startup
+  python job_monitor.py --install-morning-launch  # Daily task: open the window each morning
 
 Design invariant: a failure in any single scraper or notification must never
 take down the scheduler. Every external call is wrapped in try/except.
@@ -23,6 +24,7 @@ import logging
 import os
 import shutil
 import socket
+import subprocess
 import sys
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -45,6 +47,9 @@ SCRAPERS = [
 ]
 
 _BAT_NAME = "start_monitor.bat"
+_APP_BAT_NAME = "open_app.bat"
+# Name of the Windows Scheduled Task that opens the Job Board each morning.
+_MORNING_TASK_NAME = "JobBoardMorning"
 
 # Single-instance guard. Two schedulers running at once double-scrape, fire
 # duplicate toasts, and interleave duplicate lines into the shared log file.
@@ -230,6 +235,59 @@ def install_startup() -> None:
         print(f"ERROR: could not install to startup: {exc}")
 
 
+def install_morning_launch() -> None:
+    """Register a Windows daily task that opens the Job Board window each morning.
+
+    Unlike the Startup folder (which only fires at login), a Scheduled Task runs
+    at a fixed wall-clock time every day, so the window opens on its own. The
+    task runs ``open_app.bat`` as the current user in the interactive session,
+    so the window appears normally. Idempotent: ``/F`` overwrites an existing
+    task of the same name, so re-running just updates the time.
+    """
+    bat = Path(__file__).resolve().parent / _APP_BAT_NAME
+    if not bat.exists():
+        logger.error("Launcher %s not found next to job_monitor.py.", _APP_BAT_NAME)
+        print(f"ERROR: {_APP_BAT_NAME} not found. Cannot install morning launch.")
+        return
+
+    start_time = config.morning_reminder_time  # "HH:MM", 24-hour local clock
+    try:
+        result = subprocess.run(
+            [
+                "schtasks", "/Create",
+                "/SC", "DAILY",
+                "/TN", _MORNING_TASK_NAME,
+                "/TR", f'"{bat}"',
+                "/ST", start_time,
+                "/F",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        logger.error("schtasks not found — morning launch needs Windows.")
+        print("ERROR: schtasks is only available on Windows.")
+        return
+    except Exception as exc:
+        logger.error("Failed to install morning launch: %s", exc)
+        print(f"ERROR: could not install morning launch: {exc}")
+        return
+
+    if result.returncode == 0:
+        logger.info("Installed morning launch task %r at %s.", _MORNING_TASK_NAME, start_time)
+        print(
+            f"Installed. The Job Board will open daily at {start_time}.\n"
+            f"  Task name : {_MORNING_TASK_NAME}\n"
+            f"  Change time: re-run after editing MORNING_REMINDER_TIME in .env\n"
+            f"  Run now    : schtasks /Run /TN {_MORNING_TASK_NAME}\n"
+            f"  Remove     : schtasks /Delete /TN {_MORNING_TASK_NAME} /F"
+        )
+    else:
+        msg = (result.stderr or result.stdout or "").strip()
+        logger.error("schtasks failed (code %d): %s", result.returncode, msg)
+        print(f"ERROR: could not create the task:\n{msg}")
+
+
 def run_forever() -> None:
     """Start the scheduled jobs and block.
 
@@ -298,6 +356,7 @@ def main() -> None:
     group.add_argument("--reminder-now", action="store_true", help="Fire the morning recap toast, then exit.")
     group.add_argument("--list-recent", action="store_true", help="Print the last 20 seen jobs, then exit.")
     group.add_argument("--install-startup", action="store_true", help="Install the launcher to Startup, then exit.")
+    group.add_argument("--install-morning-launch", action="store_true", help="Install a daily Windows task that opens the Job Board window each morning, then exit.")
     args = parser.parse_args()
 
     setup_logging()
@@ -315,6 +374,8 @@ def main() -> None:
         list_recent()
     elif args.install_startup:
         install_startup()
+    elif args.install_morning_launch:
+        install_morning_launch()
     else:
         run_forever()
 
