@@ -4,19 +4,24 @@ A single scrollable tkinter window that reads the SQLite store and renders:
   * a pinned "Yesterday's unread" section (only when such jobs exist), and
   * "Today's jobs" grouped under clock-hour dividers.
 
-The window never scrapes — it is a read/mark view over the DB the background
-monitor writes. Opening a job (or simply displaying it) marks it viewed so it
-stops surfacing in tomorrow's unread section.
+It is primarily a read/mark view over the DB the background monitor writes,
+but it can also scrape on its own: the Refresh button and a timer fire a real
+scrape (off the main thread) every ``scrape_interval_minutes`` so the window
+stays current even when the background monitor process isn't running. Opening
+a job (or simply displaying it) marks it viewed so it stops surfacing in
+tomorrow's unread section.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import tkinter as tk
 from collections import OrderedDict
 from datetime import datetime, timezone
 
 import db
+import job_monitor
 from config import config
 
 from . import styles
@@ -28,11 +33,18 @@ logger = logging.getLogger(__name__)
 # indexed read of the meta table, so a tight interval is cheap.
 _UPDATE_POLL_MS = 5000
 
+# How often the window kicks off its own scrape so it stays fresh on its own,
+# without depending on the background monitor process being alive.
+_PERIODIC_SCRAPE_MS = max(1, config.scrape_interval_minutes) * 60 * 1000
+
 
 class MainWindow:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self._topmost = True
+        # Guards against overlapping scrapes (button-mashing or a periodic tick
+        # landing while a manual refresh is still running).
+        self._scraping = False
 
         root.title("Job Board")
         root.geometry(styles.WINDOW_SIZE)
@@ -48,6 +60,11 @@ class MainWindow:
         # advances, so the window stays live without a manual Refresh click.
         self._last_cycle_signal = db.get_meta(config.db_file, "last_cycle_at")
         self._schedule_update_check()
+
+        # Self-scraping: the window fetches fresh jobs on its own every
+        # ``scrape_interval_minutes`` so it stays current even when the
+        # background monitor process isn't running.
+        self._schedule_periodic_scrape()
 
     # ─── Chrome ───────────────────────────────────────────────────────────
     def _build_header(self) -> None:
@@ -65,7 +82,7 @@ class MainWindow:
         )
         self._status.pack(side="left", padx=(10, 0), pady=(6, 0))
 
-        for text, cmd in (("✕", self.root.destroy), ("Refresh", self.refresh)):
+        for text, cmd in (("✕", self.root.destroy), ("Refresh", self._start_scrape)):
             tk.Button(
                 bar, text=text, font=styles.FONT_SMALL, fg=styles.TEXT_PRIMARY,
                 bg=styles.SOURCE_BADGE_BG, activebackground=styles.DIVIDER,
@@ -180,6 +197,61 @@ class MainWindow:
             logger.error("Auto-refresh check failed: %s", exc)
         finally:
             self._schedule_update_check()
+
+    # ─── Self-scraping ────────────────────────────────────────────────────
+    def _schedule_periodic_scrape(self) -> None:
+        self.root.after(_PERIODIC_SCRAPE_MS, self._periodic_scrape)
+
+    def _periodic_scrape(self) -> None:
+        """Kick off a scrape on the timer, then reschedule the next tick."""
+        self._start_scrape()
+        self._schedule_periodic_scrape()
+
+    def _start_scrape(self) -> None:
+        """Trigger a real scrape in the background.
+
+        Scraping all sources takes ~100s and does blocking HTTP, so it must run
+        off the tkinter main thread or the window would freeze. The worker only
+        touches the DB (tkinter isn't thread-safe); the main thread polls the
+        ``_scraping`` flag via ``_watch_scrape`` to animate the status and to
+        redraw exactly once the scrape has actually finished.
+        """
+        if self._scraping:
+            logger.info("Scrape already in progress — ignoring refresh request.")
+            return
+        self._scraping = True
+        self._scrape_started = self._now_label()
+        self._scrape_dots = 0
+        self._render_scraping_status()
+        threading.Thread(target=self._scrape_worker, daemon=True).start()
+        self._watch_scrape()
+
+    def _scrape_worker(self) -> None:
+        try:
+            job_monitor.run_scrape_cycle()
+        except Exception as exc:
+            logger.error("UI-triggered scrape failed: %s", exc)
+        finally:
+            # Flips on the worker thread; the main-thread _watch_scrape poll
+            # observes it and does the (thread-safe) redraw.
+            self._scraping = False
+
+    def _render_scraping_status(self) -> None:
+        dots = "." * (self._scrape_dots % 4)
+        self._status.configure(text=f"Scraping{dots}  (started {self._scrape_started})")
+
+    def _watch_scrape(self) -> None:
+        """Animate while scraping; redraw with the real time when it finishes."""
+        if self._scraping:
+            self._scrape_dots += 1
+            self._render_scraping_status()
+            self.root.after(500, self._watch_scrape)
+            return
+        # Done: redraw now so "updated HH:MM" reflects the actual finish time.
+        self.refresh(reset_scroll=False)
+        # Keep the cycle signal in sync so the 5s poll doesn't redraw again for
+        # the same cycle we just rendered.
+        self._last_cycle_signal = db.get_meta(config.db_file, "last_cycle_at")
 
     def _render_grouped_by_hour(self, jobs: list[dict]) -> None:
         """Group today's jobs under '── 3:30 PM ──' style dividers.

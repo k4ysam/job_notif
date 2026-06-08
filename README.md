@@ -114,7 +114,10 @@ Copies `start_monitor.bat` into your Windows Startup folder (launches via
 - **Yesterday's unread** is pinned to the top and disappears once you've looked.
 - Opening the window marks the displayed jobs as viewed; `[Open →]` opens the
   posting in your browser.
-- **`Refresh`** re-reads the DB; **📌** toggles always-on-top.
+- **`Refresh`** runs a real scrape in the background (takes ~1 min) and redraws
+  when it finishes; the window also self-scrapes every `SCRAPE_INTERVAL_MINUTES`
+  (default 30) so it stays current even if `job_monitor.py` isn't running.
+  **📌** toggles always-on-top.
 
 ## 7. Troubleshooting
 
