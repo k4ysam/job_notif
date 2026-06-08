@@ -27,6 +27,14 @@ def _parse_seen_at(seen_at: str) -> datetime | None:
     return dt
 
 
+def clock_time(seen_at: str) -> str:
+    """Exact local clock time like '3:42 PM' for the Today tab."""
+    dt = _parse_seen_at(seen_at)
+    if dt is None:
+        return "unknown time"
+    return dt.astimezone().strftime("%I:%M %p").lstrip("0")
+
+
 def relative_time(seen_at: str) -> str:
     """Human relative time like 'just now', '2 hours ago', 'yesterday 4:12 PM'."""
     dt = _parse_seen_at(seen_at)
@@ -62,11 +70,16 @@ class JobCard(tk.Frame):
         on_open: Callable[[str], None],
         *,
         unread: bool = False,
+        clicked_badge: bool = False,
+        exact_time: bool = False,
     ) -> None:
         bg = styles.CARD_BG_UNREAD if unread else styles.CARD_BG
         super().__init__(parent, bg=bg, highlightthickness=0)
         self._job = job
         self._on_open = on_open
+        self._bg = bg
+        self._clicked_badge = clicked_badge
+        self._badge: tk.Label | None = None
 
         # Left accent stripe (only for unread/yesterday cards).
         stripe = tk.Frame(
@@ -107,6 +120,17 @@ class JobCard(tk.Frame):
         )
         open_btn.pack(side="right")
 
+        # Optional clicked/not-clicked flag (Today tab), left of the Open button.
+        if clicked_badge:
+            self._badge = tk.Label(
+                top,
+                font=styles.FONT_SMALL,
+                bg=bg,
+                anchor="e",
+            )
+            self._badge.pack(side="right", padx=(0, 10))
+            self._render_badge(bool(job.get("user_clicked")))
+
         # Title.
         tk.Label(
             body,
@@ -119,11 +143,13 @@ class JobCard(tk.Frame):
             wraplength=560,
         ).pack(fill="x", pady=(2, 4))
 
-        # Meta line: location • source • relative time.
+        # Meta line: location • source • time. The Today tab shows the exact
+        # clock time the job was scanned; elsewhere a friendlier relative time.
+        when = clock_time if exact_time else relative_time
         meta = (
             f"{(job.get('location') or 'Unknown')[:40]}  •  "
             f"{job.get('source') or 'Unknown'}  •  "
-            f"{relative_time(job.get('seen_at', ''))}"
+            f"{when(job.get('seen_at', ''))}"
         )
         tk.Label(
             body,
@@ -134,6 +160,15 @@ class JobCard(tk.Frame):
             anchor="w",
         ).pack(fill="x")
 
+    def _render_badge(self, clicked: bool) -> None:
+        """Paint the clicked/not-clicked flag for the Today tab."""
+        if self._badge is None:
+            return
+        if clicked:
+            self._badge.configure(text="✓ Clicked", fg=styles.CLICKED_FG, bg=self._bg)
+        else:
+            self._badge.configure(text="○ Not clicked", fg=styles.UNCLICKED_FG, bg=self._bg)
+
     def _open(self) -> None:
         url = self._job.get("url") or ""
         if url and url != "Unknown":
@@ -141,3 +176,8 @@ class JobCard(tk.Frame):
         job_id = self._job.get("job_id")
         if job_id:
             self._on_open(job_id)
+        # Flip the flag immediately so the Today tab reflects the click without
+        # waiting for a full redraw.
+        self._job["user_clicked"] = 1
+        if self._clicked_badge:
+            self._render_badge(True)

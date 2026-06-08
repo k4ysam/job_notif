@@ -126,10 +126,19 @@ schtasks /Delete /TN JobBoardMorning /F     # remove the morning launch
 
 ## 6. Using the window
 
-- **Today's jobs** are grouped under `── 3:30 PM ──` dividers, newest first.
-- **Yesterday's unread** is pinned to the top and disappears once you've looked.
-- Opening the window marks the displayed jobs as viewed; `[Open →]` opens the
-  posting in your browser.
+Two tabs:
+
+- **Feed** — **Yesterday's unread** pinned to the top (disappears once you've
+  looked), then **Today's jobs** grouped under `── 3:30 PM ──` dividers.
+- **Today** — every job scanned today, newest first, each showing its exact
+  scan time and a **`✓ Clicked` / `○ Not clicked`** flag. The flag flips to
+  clicked the moment you press `[Open →]`, and the tab header counts how many
+  you've opened (`Today (15)`).
+
+Notes:
+
+- Opening the window marks the displayed jobs as *viewed*; pressing `[Open →]`
+  additionally marks them *clicked* and opens the posting in your browser.
 - **`Refresh`** runs a real scrape in the background (takes ~1 min) and redraws
   when it finishes; the window also self-scrapes every `SCRAPE_INTERVAL_MINUTES`
   (default 30) so it stays current even if `job_monitor.py` isn't running.

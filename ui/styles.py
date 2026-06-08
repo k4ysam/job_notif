@@ -16,6 +16,8 @@ DIVIDER = "#3a3a52"       # hour-divider line / separators
 TEXT_PRIMARY = "#e0e0e0"
 TEXT_SECONDARY = "#888888"
 SOURCE_BADGE_BG = "#3a3a52"
+CLICKED_FG = "#5fce7e"     # "✓ Clicked" badge — opened by the user
+UNCLICKED_FG = "#888888"   # "○ Not clicked" badge — surfaced but not opened
 
 # ─── Fonts ───
 FONT_HEADER = ("Segoe UI", 14, "bold")

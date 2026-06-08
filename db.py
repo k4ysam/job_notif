@@ -25,22 +25,27 @@ logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS seen_jobs (
-    job_id      TEXT PRIMARY KEY,
-    title       TEXT,
-    company     TEXT,
-    url         TEXT,
-    location    TEXT,
-    source      TEXT,
-    seen_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    user_viewed INTEGER DEFAULT 0
+    job_id       TEXT PRIMARY KEY,
+    title        TEXT,
+    company      TEXT,
+    url          TEXT,
+    location     TEXT,
+    source       TEXT,
+    seen_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    user_viewed  INTEGER DEFAULT 0,
+    user_clicked INTEGER DEFAULT 0
 );
 """
 
 # Columns added after the original schema shipped. Applied idempotently on
 # init so an existing seen_jobs.db upgrades in place without losing rows.
+# ``user_viewed`` means the job was surfaced in the window; ``user_clicked``
+# means the user actually opened the posting via [Open →] — a stronger signal
+# the Today tab shows as a per-job flag.
 _MIGRATIONS = {
     "location": "ALTER TABLE seen_jobs ADD COLUMN location TEXT",
     "user_viewed": "ALTER TABLE seen_jobs ADD COLUMN user_viewed INTEGER DEFAULT 0",
+    "user_clicked": "ALTER TABLE seen_jobs ADD COLUMN user_clicked INTEGER DEFAULT 0",
 }
 
 # Small key/value side table used as a cross-process signal channel. The
@@ -54,7 +59,10 @@ CREATE TABLE IF NOT EXISTS meta (
 """
 
 # Columns selected for rows handed to the UI / recap consumers.
-_ROW_COLS = "job_id, title, company, url, location, source, seen_at, user_viewed"
+_ROW_COLS = (
+    "job_id, title, company, url, location, source, seen_at, "
+    "user_viewed, user_clicked"
+)
 
 
 def compute_job_id(source: str, title: str, company: str, url: str) -> str:
@@ -207,10 +215,24 @@ def get_unseen_by_user(db_path: str | Path) -> list[dict]:
 
 
 def mark_viewed(db_path: str | Path, job_id: str) -> None:
-    """Flag a job as opened so it stops surfacing in unread sections."""
+    """Flag a job as surfaced so it stops appearing in unread sections."""
     with _connect(db_path) as conn:
         conn.execute(
             "UPDATE seen_jobs SET user_viewed = 1 WHERE job_id = ?", (job_id,)
+        )
+
+
+def mark_clicked(db_path: str | Path, job_id: str) -> None:
+    """Flag a job as opened by the user via [Open →].
+
+    Clicking implies surfacing, so ``user_viewed`` is set too — that keeps the
+    two flags consistent (a clicked job is always also viewed).
+    """
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE seen_jobs SET user_clicked = 1, user_viewed = 1 "
+            "WHERE job_id = ?",
+            (job_id,),
         )
 
 

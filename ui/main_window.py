@@ -53,7 +53,7 @@ class MainWindow:
         root.attributes("-topmost", self._topmost)
 
         self._build_header()
-        self._build_scroll_area()
+        self._build_body()
         self.refresh()
 
         # Auto-refresh: watch the scraper's per-cycle signal and redraw when it
@@ -98,33 +98,76 @@ class MainWindow:
         )
         self._pin_btn.pack(side="right", padx=(6, 0))
 
-    def _build_scroll_area(self) -> None:
-        container = tk.Frame(self.root, bg=styles.BG)
-        container.pack(fill="both", expand=True, padx=styles.PAD, pady=(0, styles.PAD))
+    def _build_body(self) -> None:
+        """Tab bar + two independently-scrolling content areas.
 
-        self._canvas = tk.Canvas(container, bg=styles.BG, highlightthickness=0)
-        scrollbar = tk.Scrollbar(container, orient="vertical", command=self._canvas.yview)
-        self._canvas.configure(yscrollcommand=scrollbar.set)
+        Tabs are hand-rolled (two buttons that pack/forget the matching scroll
+        area) rather than ``ttk.Notebook`` so they inherit the custom dark
+        palette instead of ttk's light default theme.
+        """
+        tabbar = tk.Frame(self.root, bg=styles.BG)
+        tabbar.pack(fill="x", padx=styles.PAD, pady=(0, 6))
+        self._tab_btns: dict[str, tk.Button] = {}
+        for name, label in (("feed", "Feed"), ("today", "Today")):
+            btn = tk.Button(
+                tabbar, text=label, font=styles.FONT_SMALL, fg=styles.TEXT_PRIMARY,
+                bg=styles.SOURCE_BADGE_BG, activebackground=styles.DIVIDER,
+                activeforeground=styles.TEXT_PRIMARY, relief="flat", bd=0,
+                padx=16, pady=4, cursor="hand2",
+                command=lambda n=name: self._show_tab(n),
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._tab_btns[name] = btn
+
+        body = tk.Frame(self.root, bg=styles.BG)
+        body.pack(fill="both", expand=True, padx=styles.PAD, pady=(0, styles.PAD))
+
+        self._feed_container, self._feed_canvas, self._feed_list = self._make_scroll_area(body)
+        self._today_container, self._today_canvas, self._today_list = self._make_scroll_area(body)
+
+        self._active_canvas = self._feed_canvas
+        self._show_tab("feed")
+        # Mouse-wheel scrolling (Windows delta is in multiples of 120). One
+        # global binding drives whichever tab is currently visible.
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+
+    def _make_scroll_area(self, parent: tk.Widget) -> tuple[tk.Frame, tk.Canvas, tk.Frame]:
+        """Build one scrollable column; returns (container, canvas, inner list)."""
+        container = tk.Frame(parent, bg=styles.BG)
+        canvas = tk.Canvas(container, bg=styles.BG, highlightthickness=0)
+        scrollbar = tk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
 
         scrollbar.pack(side="right", fill="y")
-        self._canvas.pack(side="left", fill="both", expand=True)
+        canvas.pack(side="left", fill="both", expand=True)
 
-        self._list = tk.Frame(self._canvas, bg=styles.BG)
-        self._window_id = self._canvas.create_window((0, 0), window=self._list, anchor="nw")
+        inner = tk.Frame(canvas, bg=styles.BG)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
 
-        self._list.bind(
+        inner.bind(
             "<Configure>",
-            lambda e: self._canvas.configure(scrollregion=self._canvas.bbox("all")),
+            lambda e, c=canvas: c.configure(scrollregion=c.bbox("all")),
         )
-        self._canvas.bind(
+        canvas.bind(
             "<Configure>",
-            lambda e: self._canvas.itemconfigure(self._window_id, width=e.width),
+            lambda e, c=canvas, w=window_id: c.itemconfigure(w, width=e.width),
         )
-        # Mouse-wheel scrolling (Windows delta is in multiples of 120).
-        self._canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        return container, canvas, inner
+
+    def _show_tab(self, name: str) -> None:
+        """Reveal the chosen tab's scroll area and highlight its button."""
+        containers = {"feed": self._feed_container, "today": self._today_container}
+        for n, container in containers.items():
+            if n == name:
+                container.pack(fill="both", expand=True)
+            else:
+                container.pack_forget()
+        self._active_canvas = self._feed_canvas if name == "feed" else self._today_canvas
+        for n, btn in self._tab_btns.items():
+            btn.configure(bg=styles.ACCENT if n == name else styles.SOURCE_BADGE_BG)
 
     def _on_mousewheel(self, event: tk.Event) -> None:
-        self._canvas.yview_scroll(int(-event.delta / 120), "units")
+        self._active_canvas.yview_scroll(int(-event.delta / 120), "units")
 
     def _toggle_pin(self) -> None:
         self._topmost = not self._topmost
@@ -133,16 +176,19 @@ class MainWindow:
 
     # ─── Rendering ────────────────────────────────────────────────────────
     def refresh(self, *, reset_scroll: bool = True) -> None:
-        """Re-read the DB and redraw the whole list.
+        """Re-read the DB and redraw both tabs.
 
         ``reset_scroll`` is True for the initial load and the manual Refresh
         button. Auto-refresh passes False so a background redraw keeps the
-        user's current scroll position instead of yanking back to the top.
+        user's current scroll position in each tab instead of yanking to top.
         """
-        prev_top = self._canvas.yview()[0]
+        feed_top = self._feed_canvas.yview()[0]
+        today_top = self._today_canvas.yview()[0]
         self._status.configure(text=f"updated {self._now_label()}")
 
-        for child in self._list.winfo_children():
+        for child in self._feed_list.winfo_children():
+            child.destroy()
+        for child in self._today_list.winfo_children():
             child.destroy()
 
         try:
@@ -152,31 +198,51 @@ class MainWindow:
             today = db.get_todays_jobs(config.db_file)
         except Exception as exc:
             logger.error("Failed to load jobs: %s", exc)
-            self._empty(f"Could not load jobs: {exc}")
+            self._empty(self._feed_list, f"Could not load jobs: {exc}")
+            self._empty(self._today_list, f"Could not load jobs: {exc}")
             return
 
-        if not yesterday_unread and not today:
-            self._empty("No jobs yet. The monitor will fill this in as it scrapes.")
-            return
+        self._render_feed(yesterday_unread, today)
+        self._render_today(today)
+        self._tab_btns["today"].configure(text=f"Today ({len(today)})")
 
-        if yesterday_unread:
-            self._section(f"📋 Yesterday's unread ({len(yesterday_unread)})")
-            for job in yesterday_unread:
-                self._card(job, unread=True)
-
-        if today:
-            self._section("🕐 Today's jobs")
-            self._render_grouped_by_hour(today)
-
-        # Displaying a job counts as surfacing it — mark everything shown viewed
-        # so it won't reappear in tomorrow's unread section.
+        # Displaying a job in the feed counts as surfacing it — mark everything
+        # shown viewed so it won't reappear in tomorrow's unread section. This
+        # is the weaker "seen" flag; the Today tab's badge tracks real clicks.
         self._mark_all_viewed(yesterday_unread + today)
 
         if reset_scroll:
-            self._canvas.yview_moveto(0.0)
+            self._feed_canvas.yview_moveto(0.0)
+            self._today_canvas.yview_moveto(0.0)
         else:
-            # Restore after the list re-lays out and scrollregion updates.
-            self.root.after_idle(lambda: self._canvas.yview_moveto(prev_top))
+            # Restore after the lists re-lay out and scrollregions update.
+            self.root.after_idle(lambda: self._feed_canvas.yview_moveto(feed_top))
+            self.root.after_idle(lambda: self._today_canvas.yview_moveto(today_top))
+
+    def _render_feed(self, yesterday_unread: list[dict], today: list[dict]) -> None:
+        """The original view: yesterday's unread, then today grouped by hour."""
+        parent = self._feed_list
+        if not yesterday_unread and not today:
+            self._empty(parent, "No jobs yet. Hit Refresh to scan now.")
+            return
+        if yesterday_unread:
+            self._section(parent, f"📋 Yesterday's unread ({len(yesterday_unread)})")
+            for job in yesterday_unread:
+                self._card(parent, job, unread=True)
+        if today:
+            self._section(parent, "🕐 Today's jobs")
+            self._render_grouped_by_hour(parent, today)
+
+    def _render_today(self, today: list[dict]) -> None:
+        """The Today tab: every job scanned today, with its time + clicked flag."""
+        parent = self._today_list
+        if not today:
+            self._empty(parent, "No jobs scanned today yet. Hit Refresh to scan now.")
+            return
+        clicked = sum(1 for j in today if j.get("user_clicked"))
+        self._section(parent, f"🗓 Scanned today — {len(today)} job(s), {clicked} clicked")
+        for job in today:
+            self._card(parent, job, unread=False, clicked_badge=True, exact_time=True)
 
     @staticmethod
     def _now_label() -> str:
@@ -253,7 +319,7 @@ class MainWindow:
         # the same cycle we just rendered.
         self._last_cycle_signal = db.get_meta(config.db_file, "last_cycle_at")
 
-    def _render_grouped_by_hour(self, jobs: list[dict]) -> None:
+    def _render_grouped_by_hour(self, parent: tk.Widget, jobs: list[dict]) -> None:
         """Group today's jobs under '── 3:30 PM ──' style dividers.
 
         Bucket key is the local half-hour the job was seen, matching the
@@ -265,9 +331,9 @@ class MainWindow:
             buckets.setdefault(label, []).append(job)
 
         for label, group in buckets.items():
-            self._divider(label)
+            self._divider(parent, label)
             for job in group:
-                self._card(job, unread=False)
+                self._card(parent, job, unread=False)
 
     @staticmethod
     def _hour_label(seen_at: str) -> str:
@@ -282,14 +348,14 @@ class MainWindow:
             return "Earlier"
 
     # ─── Small builders ───────────────────────────────────────────────────
-    def _section(self, text: str) -> None:
+    def _section(self, parent: tk.Widget, text: str) -> None:
         tk.Label(
-            self._list, text=text, font=styles.FONT_SECTION,
+            parent, text=text, font=styles.FONT_SECTION,
             fg=styles.TEXT_PRIMARY, bg=styles.BG, anchor="w",
         ).pack(fill="x", pady=(14, 6))
 
-    def _divider(self, text: str) -> None:
-        row = tk.Frame(self._list, bg=styles.BG)
+    def _divider(self, parent: tk.Widget, text: str) -> None:
+        row = tk.Frame(parent, bg=styles.BG)
         row.pack(fill="x", pady=(10, 4))
         tk.Label(
             row, text=f"── {text} ", font=styles.FONT_SMALL,
@@ -297,21 +363,29 @@ class MainWindow:
         ).pack(side="left")
         tk.Frame(row, bg=styles.DIVIDER, height=1).pack(side="left", fill="x", expand=True, pady=8)
 
-    def _card(self, job: dict, *, unread: bool) -> None:
-        JobCard(self._list, job, self._on_open, unread=unread).pack(fill="x", pady=4)
+    def _card(
+        self, parent: tk.Widget, job: dict, *,
+        unread: bool, clicked_badge: bool = False, exact_time: bool = False,
+    ) -> None:
+        JobCard(
+            parent, job, self._on_open,
+            unread=unread, clicked_badge=clicked_badge, exact_time=exact_time,
+        ).pack(fill="x", pady=4)
 
-    def _empty(self, message: str) -> None:
+    def _empty(self, parent: tk.Widget, message: str) -> None:
         tk.Label(
-            self._list, text=message, font=styles.FONT_BODY,
+            parent, text=message, font=styles.FONT_BODY,
             fg=styles.TEXT_SECONDARY, bg=styles.BG, wraplength=600, justify="center",
         ).pack(pady=60)
 
     # ─── Callbacks ────────────────────────────────────────────────────────
     def _on_open(self, job_id: str) -> None:
+        # Triggered by [Open →]: the user actually opened the posting, so this
+        # is the strong "clicked" signal (which also marks the job viewed).
         try:
-            db.mark_viewed(config.db_file, job_id)
+            db.mark_clicked(config.db_file, job_id)
         except Exception as exc:
-            logger.error("Failed to mark job viewed: %s", exc)
+            logger.error("Failed to mark job clicked: %s", exc)
 
     def _mark_all_viewed(self, jobs: list[dict]) -> None:
         for job in jobs:
